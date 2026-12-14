@@ -113,9 +113,23 @@ def _refusal(message: str) -> IntegrationError:
     return IntegrationError(message, code=CODE_UNSUPPORTED)
 
 
-def _flag(value) -> bool:
-    """A boolean argument; a workflow may pass the string "false"."""
-    return value.strip().lower() in ("1", "true", "yes", "y", "on") if isinstance(value, str) else bool(value)
+_YES = ("true", "1", "yes", "y", "on")
+_NO = ("false", "0", "no", "n", "off")
+
+
+def _flag(value, default: bool) -> bool:
+    """A yes/no argument; a workflow may pass the string "false". Blank is "not given" (``default``); any other word is
+    refused, since guessing wrong can make a private message public."""
+    if value is None:
+        return default
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if not word:
+            return default
+        if word in _YES or word in _NO:
+            return word in _YES
+        raise _refusal(f"{value!r} is not yes or no.")
+    return bool(value)
 
 
 def _sniff_image(data: bytes) -> str | None:
@@ -742,7 +756,7 @@ class BlueskyProvider(IntegrationProvider):
         link = str(args.get("link") or "").strip()
         if link and urlparse(link).scheme not in ("http", "https"):
             raise _refusal("'link' must be an http(s) URL.")
-        return text, urls, alts, link, bool(args.get("dry_run", False))
+        return text, urls, alts, link, _flag(args.get("dry_run"), False)
 
     @staticmethod
     def _with_link(text: str, link: str) -> str:
@@ -877,7 +891,7 @@ class BlueskyProvider(IntegrationProvider):
         rkey = raw.rsplit("/", 1)[-1]
         if not _RKEY.match(rkey) or rkey in (".", ".."):
             raise _refusal("delete_post needs the post's record key (rkey), e.g. 3kabc123xyz.")
-        if bool(args.get("dry_run", False)):
+        if _flag(args.get("dry_run"), False):
             return {
                 "deleted": False,
                 "dry_run": True,
@@ -1033,7 +1047,7 @@ class BlueskyProvider(IntegrationProvider):
                 break
         else:
             ctx.logger.warning(
-                "bluesky: more than %d new notifications; the rest are picked up on the next poll", MAX_NOTIFICATION_PAGES * NOTIFICATION_PAGE_SIZE
+                "bluesky: more than %d new notifications; the older ones are not read", MAX_NOTIFICATION_PAGES * NOTIFICATION_PAGE_SIZE
             )
         return sorted(found.values(), key=lambda e: e[0]), newest
 
@@ -1112,8 +1126,8 @@ class BlueskyProvider(IntegrationProvider):
     def _action_reply(self, args: dict, ctx: IntegrationContext) -> dict:
         raw = self._required_text(args, "comment_id", "reply", "the at:// URI of the post to answer")
         text = self._required_text(args, "text", "reply", "the reply")
-        private = True if args.get("private") is None else _flag(args["private"])
-        dry_run = _flag(args.get("dry_run", False))
+        private = _flag(args.get("private"), True)
+        dry_run = _flag(args.get("dry_run"), False)
         uri = self._to_uri(ctx, raw, "comment_id")
         if private:
             return self._reply_private(ctx, uri, text, dry_run)
@@ -1213,7 +1227,7 @@ class BlueskyProvider(IntegrationProvider):
 
     def _action_hide(self, args: dict, ctx: IntegrationContext) -> dict:
         raw = self._required_text(args, "comment_id", "hide", "the at:// URI of the reply")
-        hidden = True if args.get("hidden") is None else _flag(args["hidden"])
+        hidden = _flag(args.get("hidden"), True)
 
         uri = self._to_uri(ctx, raw, "comment_id")
 
@@ -1278,7 +1292,7 @@ class BlueskyProvider(IntegrationProvider):
         if not isinstance(to, dict):
             raise _refusal("message needs 'to': {id} (a DID) or {handle}.")
         text = self._required_text(args, "text", "message", "the message")
-        dry_run = _flag(args.get("dry_run", False))
+        dry_run = _flag(args.get("dry_run"), False)
         did = str(to.get("id") or "").strip()
         handle = str(to.get("handle") or "").strip().removeprefix("@").lower()
         if did and not DID.match(did):

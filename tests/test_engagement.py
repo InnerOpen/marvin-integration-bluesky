@@ -950,3 +950,16 @@ def test_messages_are_still_read_when_chat_failed_on_the_very_first_poll(http):
 
     assert [i["kind"] for i in first["items"]] == ["reply"]
     assert [i["kind"] for i in second["items"]] == ["message"]
+
+
+# ---- yes/no words -------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["private", "dry_run"])
+def test_a_word_that_is_neither_yes_nor_no_is_refused(http, name):
+    refused("reply", {"comment_id": ALICE_REPLY, "text": "hi", name: "maybe"}, http)
+
+
+def test_a_blank_private_keeps_the_default(http):
+    out = run("reply", {"comment_id": ALICE_REPLY, "text": "hello", "private": "", "dry_run": True}, http)
+    assert out["private"] is True
