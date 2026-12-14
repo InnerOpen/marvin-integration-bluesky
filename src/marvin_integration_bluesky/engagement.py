@@ -59,7 +59,8 @@ def iso_utc(value) -> str | None:
 
 # ---- the cursor ---------------------------------------------------------------------------------------------------------------------
 # Notifications arrive newest first and Bluesky has no "since" parameter, so the cursor is the position of the newest notification
-# handed over: its indexedAt plus its uri (a tie-break for notifications indexed in the same millisecond). It is opaque to callers.
+# handed over: its indexedAt plus its uri (a tie-break for notifications indexed in the same millisecond). Direct messages come
+# from another service and can fail on their own, so the cursor can hold a second, older position for them. It is opaque to callers.
 
 
 def note_key(note: dict) -> tuple[datetime, str]:
@@ -89,20 +90,44 @@ def chat_item(convo: dict, message: dict) -> tuple[tuple[datetime, str], dict] |
     return (sent, f"chat:{item_id}"), item
 
 
-def encode_cursor(key: tuple[datetime, str]) -> str:
-    raw = json.dumps({"t": key[0].astimezone(UTC).isoformat(timespec="microseconds"), "u": key[1]}, separators=(",", ":"))
+def encode_cursor(key: tuple[datetime, str], chat=...) -> str:
+    """``key`` is how far notifications are read. ``chat`` says how far direct messages are, only when that differs: an older key
+    while chat can't be read, None when it has never been read."""
+    data = _position(key)
+    if chat is not ... and chat != key:
+        data["c"] = None if chat is None else _position(chat)
+    raw = json.dumps(data, separators=(",", ":"))
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
 def decode_cursor(cursor: str) -> tuple[datetime, str]:
-    """The key a cursor stands for; ValueError when it is not one this plugin returned."""
+    """The notifications key a cursor stands for; ValueError when it is not one this plugin returned."""
+    return _decode(cursor)[0]
+
+
+def decode_chat_cursor(cursor: str) -> tuple[datetime, str] | None:
+    """The direct-messages key a cursor stands for (the notifications one unless the cursor says otherwise)."""
+    return _decode(cursor)[1]
+
+
+def _position(key: tuple[datetime, str]) -> dict:
+    return {"t": key[0].astimezone(UTC).isoformat(timespec="microseconds"), "u": key[1]}
+
+
+def _key(data: dict) -> tuple[datetime, str]:
+    when = parse_time(data["t"])
+    uri = data["u"]
+    if when is None or not isinstance(uri, str):
+        raise ValueError
+    return when, uri
+
+
+def _decode(cursor: str) -> tuple[tuple[datetime, str], tuple[datetime, str] | None]:
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
-        when = parse_time(data["t"])
-        uri = data["u"]
-        if when is None or not isinstance(uri, str):
-            raise ValueError
-        return when, uri
+        key = _key(data)
+        chat = data.get("c", data)
+        return key, None if chat is None else _key(chat)
     except (ValueError, KeyError, TypeError):
         raise ValueError("'since' must be the cursor this plugin returned last time.") from None
 

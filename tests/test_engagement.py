@@ -8,7 +8,7 @@ from conftest import DID, FAKE_PASSWORD, HANDLE, SERVICE, make_ctx, reply
 from marvin_integration_sdk import IntegrationError
 
 from marvin_integration_bluesky import BlueskyProvider
-from marvin_integration_bluesky.engagement import decode_cursor, encode_cursor, note_key
+from marvin_integration_bluesky.engagement import decode_chat_cursor, decode_cursor, encode_cursor, note_key, parse_time
 
 P = BlueskyProvider()
 SESSION = f"{SERVICE}/xrpc/com.atproto.server.createSession"
@@ -886,3 +886,67 @@ def test_a_chat_service_that_fails_still_leaves_the_comments(http):
     out = run("comments", {"kinds": ["reply", "message"]}, http)
 
     assert [i["kind"] for i in out["items"]] == ["reply"]
+
+
+@pytest.mark.parametrize("path", [CONVOS, MESSAGES])
+@pytest.mark.parametrize("status", [429, 502])
+def test_a_chat_read_that_fails_for_now_holds_the_message_position_so_the_message_is_read_later(http, path, status):
+    """A direct message older than a comment must not be passed by the cursor while chat can't be read."""
+    feed(http, [note(5, text="great post", parent=MINE)])
+    chats(http, [dm(3, text="hello?")])
+    healthy = http.routes[path]
+    http.routes[path] = reply(status, {"error": "UpstreamFailure", "message": "try later"})
+    since = encode_cursor((parse_time(at(1)), ""))
+
+    first = run("comments", {"kinds": ["reply", "message"], "since": since}, http)
+
+    assert [i["kind"] for i in first["items"]] == ["reply"]  # the comments still come
+    assert decode_cursor(first["cursor"])[0] == parse_time(at(5)) and decode_chat_cursor(first["cursor"]) == decode_cursor(since)
+
+    http.routes[path] = healthy
+    second = run("comments", {"kinds": ["reply", "message"], "since": first["cursor"]}, http)
+
+    assert [i["kind"] for i in second["items"]] == ["message"]
+
+
+def test_a_chat_the_app_password_cannot_read_does_not_hold_the_cursor(http):
+    feed(http, [note(3, text="great post", parent=MINE)])
+    http.routes[CONVOS] = reply(401, {"error": "AuthMissing", "message": "Bad token scope"})
+
+    out = run("comments", {"kinds": ["reply", "message"], "since": encode_cursor((parse_time(at(1)), ""))}, http)
+
+    assert parse_time(at(3)) == BlueskyProvider._parse_comments({"since": out["cursor"]})[0][0]
+
+
+def test_comments_keep_draining_while_chat_stays_down_and_the_messages_are_not_passed(http):
+    """A chat route that keeps failing must not freeze the comments at the first ``limit``."""
+    feed(http, [note(n, text=f"c{n}", parent=MINE) for n in range(4, 8)])
+    chats(http, [dm(3, text="hello?")])
+    healthy = http.routes[CONVOS]
+    http.routes[CONVOS] = reply(502, {"error": "UpstreamFailure", "message": "try later"})
+    args = {"kinds": ["reply", "message"], "limit": 2}
+
+    one = run("comments", {**args, "since": encode_cursor((parse_time(at(1)), ""))}, http)
+    two = run("comments", {**args, "since": one["cursor"]}, http)
+
+    assert [i["id"][-4:] for i in one["items"] + two["items"]] == ["0004", "0005", "0006", "0007"]
+
+    http.routes[CONVOS] = healthy
+    three = run("comments", {**args, "since": two["cursor"]}, http)
+
+    assert [i["kind"] for i in three["items"]] == ["message"]
+    assert run("comments", {**args, "since": three["cursor"]}, http)["items"] == []
+
+
+def test_messages_are_still_read_when_chat_failed_on_the_very_first_poll(http):
+    feed(http, [note(5, text="great post", parent=MINE)])
+    chats(http, [dm(3, text="hello?")])
+    healthy = http.routes[CONVOS]
+    http.routes[CONVOS] = reply(502, {"error": "UpstreamFailure", "message": "try later"})
+
+    first = run("comments", {"kinds": ["reply", "message"]}, http)
+    http.routes[CONVOS] = healthy
+    second = run("comments", {"kinds": ["reply", "message"], "since": first["cursor"]}, http)
+
+    assert [i["kind"] for i in first["items"]] == ["reply"]
+    assert [i["kind"] for i in second["items"]] == ["message"]

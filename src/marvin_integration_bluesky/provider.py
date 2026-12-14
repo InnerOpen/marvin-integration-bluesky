@@ -42,6 +42,7 @@ from .engagement import (
     NOTIFICATION_REASONS,
     RKEY,
     chat_item,
+    decode_chat_cursor,
     decode_cursor,
     encode_cursor,
     note_key,
@@ -1037,16 +1038,17 @@ class BlueskyProvider(IntegrationProvider):
         return sorted(found.values(), key=lambda e: e[0]), newest
 
     def _read_chat(self, ctx: IntegrationContext, session: dict, boundary, limit: int):
-        """Chat messages from other people newer than ``boundary``, as ``([(key, item)], newest key)``: the conversations whose last
-        message is new, read back a page each. Chat is a separate service: when it refuses or fails (an app password without
-        direct-message access, a server that doesn't route chat), no messages are read and the comments still come."""
+        """Chat messages from other people newer than ``boundary``, as ``([(key, item)], newest key, missed)``: the conversations
+        whose last message is new, read back a page each. Chat is a separate service: when it refuses or fails, no messages are
+        read and the comments still come. ``missed`` says the failure may pass (rate limit, outage), so there may be messages
+        still to read; a refusal that stays (no direct-message access, a server that doesn't route chat) is not missed."""
         try:
-            return self._chat_messages(ctx, session, boundary, limit)
+            return (*self._chat_messages(ctx, session, boundary, limit), False)
         except IntegrationError as e:
             if getattr(e, "at_error", "") == "ExpiredToken":
                 raise  # the session: _with_session signs in again and retries
             ctx.logger.info("bluesky: direct messages not read this time (the comments still are): %s", e)
-            return [], None
+            return [], None, e.code != CODE_UNSUPPORTED and getattr(e, "at_error", "") != "MethodNotImplemented"
 
     def _chat_messages(self, ctx: IntegrationContext, session: dict, boundary, limit: int):
         convos = self._chat(ctx, session, "chat.bsky.convo.listConvos", "listing conversations", params=[("limit", str(CHAT_CONVOS_PAGE))])
@@ -1073,29 +1075,37 @@ class BlueskyProvider(IntegrationProvider):
             found = found[-limit:]
         return found, (found[-1][0] if found else None)
 
-    def _read_all(self, ctx: IntegrationContext, session: dict, boundary, limit: int, kinds: tuple[str, ...]):
-        """Notifications, and chat messages when ``message`` is asked for, merged by time under one cursor."""
+    def _read_all(self, ctx: IntegrationContext, session: dict, boundary, chat_boundary, limit: int, kinds: tuple[str, ...]):
+        """Notifications, and chat messages when ``message`` is asked for, each from its own position and merged by time, as
+        ``(entries, newest key, chat missed)``."""
         entries, newest = self._read_notifications(ctx, session, boundary, limit, kinds)
+        missed = False
         if KIND_MESSAGE in kinds:
-            chats, chat_newest = self._read_chat(ctx, session, boundary, limit)
+            chats, chat_newest, missed = self._read_chat(ctx, session, chat_boundary, limit)
             entries = sorted([*entries, *chats], key=lambda e: e[0])
             newest = max((k for k in (newest, chat_newest) if k is not None), default=None)
-        return entries, newest
+        return entries, newest, missed
 
     def _action_comments(self, args: dict, ctx: IntegrationContext) -> dict:
         boundary, limit, kinds = self._parse_comments(args)
         since = str(args.get("since") or "")
-        entries, newest = self._with_session(ctx, lambda session: self._read_all(ctx, session, boundary, limit, kinds))
-        if newest is None or (boundary is not None and newest <= boundary):
+        chat_boundary = decode_chat_cursor(since) if since else None
+        entries, newest, chat_missed = self._with_session(ctx, lambda session: self._read_all(ctx, session, boundary, chat_boundary, limit, kinds))
+        if newest is None:
             return {"items": [], "cursor": since}
         if boundary is None:  # no cursor: the newest ``limit``, oldest first
-            kept, cursor = entries[-limit:], newest
+            kept, end = entries[-limit:], newest
         elif len(entries) > limit:  # more waiting: stop after the last one handed over, the next poll starts there
             kept = entries[:limit]
-            cursor = kept[-1][0]
+            end = kept[-1][0]
         else:
-            kept, cursor = entries, newest
-        return {"items": [item for _, item in kept], "cursor": encode_cursor(cursor)}
+            kept, end = entries, newest
+        # Neither position goes back. Messages that couldn't be read for now keep theirs, so they are read later.
+        cursor = end if boundary is None else max(boundary, end)
+        chat_cursor = chat_boundary if chat_missed else (end if chat_boundary is None else max(chat_boundary, end))
+        if (cursor, chat_cursor) == (boundary, chat_boundary):
+            return {"items": [], "cursor": since}
+        return {"items": [item for _, item in kept], "cursor": encode_cursor(cursor, chat_cursor)}
 
     # ---- reply (social.reply) ---------------------------------------------------------------
 

@@ -26,7 +26,8 @@ them (Marvin's shared **engagement** capabilities). There is no third-party serv
   under your post is kind `reply`; a mention is `mention`, and so is a quote of your post. `comment` is never produced.
   With `message` in `kinds` it also reads **chat** (direct) messages from other people, merged by time under the same
   cursor (the 20 most recently active conversations each poll). That needs an app password with direct-message access; without
-  it the comments still come and no messages are read. Marvin's Social inbox keeps them and answers them only by a chat message.
+  it the comments still come and no messages are read. When chat fails for a while (rate limit, outage), the comments still come
+  and the cursor keeps its place for messages, so they are read once chat answers again. Marvin's Social inbox keeps them and answers them only by a chat message.
 - **Reply** (`reply`, `social.reply`, needs approval): args `comment_id` (an item's `id`), `text`, `private` (default true), `dry_run`.
   Private is a Bluesky chat message to the person (needs the DM permission above); `private: false` replies publicly in the thread.
   Returns `replied`, `reply_id`, `private`, `url` (public only), `network` and, on a dry run, `would_reply`. The text goes out as
