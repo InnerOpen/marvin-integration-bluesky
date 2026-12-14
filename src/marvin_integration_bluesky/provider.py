@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from datetime import UTC, datetime
+from functools import partial
 from typing import ClassVar
 from urllib.parse import quote, urlencode, urlparse
 
@@ -30,6 +31,9 @@ from marvin_integration_sdk import (
     WorkflowRecipe,
     register_provider,
 )
+from marvin_integration_sdk.http import header, retry_after
+from marvin_integration_sdk.media import sniff_image
+from marvin_integration_sdk.social import flag, social_action
 
 from .engagement import (
     BSKY_POST_URL,
@@ -95,7 +99,6 @@ ERROR_POLICY: ErrorPolicy = {
     CODE_RATE_LIMITED: Handle(retry=Retry(backoff=(60, 300, 900)), then=Handle(notify=True)),
 }
 
-IMAGE_SIGNATURES = ((b"\xff\xd8\xff", "image/jpeg"), (b"\x89PNG\r\n\x1a\n", "image/png"), (b"GIF8", "image/gif"))
 _RKEY = re.compile(r"^[A-Za-z0-9._:~-]{1,512}$")
 _META = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 _ATTR = re.compile(r"""([a-zA-Z:_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
@@ -113,75 +116,11 @@ def _refusal(message: str) -> IntegrationError:
     return IntegrationError(message, code=CODE_UNSUPPORTED)
 
 
-_YES = ("true", "1", "yes", "y", "on")
-_NO = ("false", "0", "no", "n", "off")
-
-
-def _flag(value, default: bool) -> bool:
-    """A yes/no argument; a workflow may pass the string "false". Blank is "not given" (``default``); any other word is
-    refused, since guessing wrong can make a private message public."""
-    if value is None:
-        return default
-    if isinstance(value, str):
-        word = value.strip().lower()
-        if not word:
-            return default
-        if word in _YES or word in _NO:
-            return word in _YES
-        raise _refusal(f"{value!r} is not yes or no.")
-    return bool(value)
-
-
-def _sniff_image(data: bytes) -> str | None:
-    for magic, mime in IMAGE_SIGNATURES:
-        if data.startswith(magic):
-            return mime
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "image/webp"
-    return None
-
-
-def _header(resp: Response, name: str) -> str:
-    return next((v for k, v in (resp.headers or {}).items() if k.lower() == name), "")
+_flag = partial(flag, refuse=_refusal)
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-_STR = {"type": "string"}
-_COMMENT_ITEM = {
-    "type": "object",
-    "properties": {
-        "id": {**_STR, "description": "The post's at:// URI: pass it to reply, like, hide and delete_comment."},
-        "kind": {
-            "type": "string",
-            "enum": list(COMMENT_KINDS),
-            "description": "reply: answers one of your posts. mention: a mention, or a quote of your post.",
-        },
-        "post_id": {
-            "type": ["string", "null"],
-            "description": "The post this one replies to (record.reply.parent), or the quoted post; null for a plain mention.",
-        },
-        "post_url": {"type": ["string", "null"], "description": "bsky.app link to that post."},
-        "author": {
-            "type": "object",
-            "properties": {"id": {**_STR, "description": "The author's DID."}, "handle": _STR, "name": {**_STR, "description": "Display name."}},
-        },
-        "text": _STR,
-        "created_at": {**_STR, "description": "ISO 8601, UTC."},
-        "url": {"type": ["string", "null"], "description": "https://bsky.app/profile/<handle>/post/<rkey>"},
-        "network": {"type": "string", "const": NETWORK},
-    },
-}
-_COMMENTS_OUTPUT = {
-    "type": "object",
-    "properties": {
-        "items": {"type": "array", "items": _COMMENT_ITEM, "description": "Oldest first."},
-        "cursor": {**_STR, "description": "Pass as 'since' next time."},
-    },
-    "required": ["items", "cursor"],
-}
 
 
 def pds_endpoint(did_doc) -> str | None:
@@ -300,53 +239,29 @@ class BlueskyProvider(IntegrationProvider):
     error_policy: ClassVar[ErrorPolicy] = ERROR_POLICY
 
     actions = (
-        ProviderAction(
-            key="post",
+        social_action(
+            "post",
+            network=NETWORK,
             label="Post to Bluesky",
             description=(
                 "Marvin's shared social post. The text is posted with its links made clickable; up to 4 pictures are uploaded with "
                 "their alt text; a link with no pictures becomes a link card. Bluesky allows 300 characters."
             ),
-            capability="social.post",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "text": {
-                        "type": "string",
-                        "description": f"Up to {TEXT_MAX_GRAPHEMES} characters (graphemes), including a link that gets appended.",
-                    },
-                    "images": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "maxItems": MAX_IMAGES,
-                        "description": f"Up to {MAX_IMAGES} public https image URLs, each at most 1 MB (JPEG, PNG, WebP or GIF).",
-                    },
-                    "alt": {"type": "array", "items": {"type": "string"}, "description": "Alt text, one per image, in order."},
-                    "link": {
-                        "type": "string",
-                        "description": "A URL appended to the text (unless it is already there); with no pictures it also becomes a link card.",
-                    },
-                    "dry_run": {
-                        "type": "boolean",
-                        "default": False,
-                        "description": "Return the post that would be made, without signing in or posting.",
-                    },
+            inputs={
+                "text": {"description": f"Up to {TEXT_MAX_GRAPHEMES} characters (graphemes), including a link that gets appended."},
+                "images": {
+                    "maxItems": MAX_IMAGES,
+                    "description": f"Up to {MAX_IMAGES} public https image URLs, each at most 1 MB (JPEG, PNG, WebP or GIF).",
                 },
-                "required": ["text"],
-                "additionalProperties": False,
+                "alt": {"description": "Alt text, one per image, in order."},
+                "link": {"description": "A URL appended to the text (unless it is already there); with no pictures it also becomes a link card."},
+                "dry_run": {"description": "Return the post that would be made, without signing in or posting."},
             },
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "posted": {"type": "boolean"},
-                    "post_id": {"type": ["string", "null"], "description": "The post's record key (rkey): what delete_post takes."},
-                    "url": {"type": ["string", "null"], "description": "https://bsky.app/profile/<handle>/post/<rkey>"},
-                    "network": {"type": "string", "const": "bluesky"},
-                    "would_post": {"type": "object", "description": "A dry run only: the record and embed plan that would be sent."},
-                },
+            outputs={
+                "post_id": {"description": "The post's record key (rkey): what delete_post takes."},
+                "url": {"description": "https://bsky.app/profile/<handle>/post/<rkey>"},
+                "would_post": {"description": "A dry run only: the record and embed plan that would be sent."},
             },
-            cost_hint="free",
-            requires_approval=True,
         ),
         ProviderAction(
             key="delete_post",
@@ -366,8 +281,9 @@ class BlueskyProvider(IntegrationProvider):
             },
             requires_approval=True,
         ),
-        ProviderAction(
-            key="comments",
+        social_action(
+            "comments",
+            network=NETWORK,
             label="Read replies and mentions",
             description=(
                 "Read the replies to your posts, the posts that mention you and the posts that quote you, from your notifications, as "
@@ -375,176 +291,98 @@ class BlueskyProvider(IntegrationProvider):
                 "your posts is also 'mention' (Bluesky has no separate comments). Pass back the cursor from the last call as 'since' to get "
                 "only what is new."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "since": {
-                        **_STR,
-                        "description": "The cursor this action returned last time (opaque). Omit it on a first run: you get the newest items.",
-                    },
-                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_COMMENTS_LIMIT, "default": DEFAULT_COMMENTS_LIMIT},
-                    "kinds": {
-                        "type": "array",
-                        "items": {"type": "string", "enum": list(COMMENT_KINDS)},
-                        "description": "Only these kinds (default: all).",
-                    },
-                },
-                "additionalProperties": False,
+            inputs={
+                "since": {"description": "The cursor this action returned last time (opaque). Omit it on a first run: you get the newest items."},
+                "limit": {"maximum": MAX_COMMENTS_LIMIT, "default": DEFAULT_COMMENTS_LIMIT},
+                "kinds": {"items": {"type": "string", "enum": list(COMMENT_KINDS)}, "description": "Only these kinds (default: all)."},
             },
-            capability="social.comments",
-            output_schema=_COMMENTS_OUTPUT,
-            cost_hint="free",
+            outputs={
+                "items": {"description": "Oldest first."},
+                "cursor": {"description": "Pass as 'since' next time."},
+                "items.id": {"description": "The post's at:// URI: pass it to reply, like, hide and delete_comment."},
+                "items.kind": {
+                    "enum": list(COMMENT_KINDS),
+                    "description": "reply: answers one of your posts. mention: a mention, or a quote of your post.",
+                },
+                "items.post_id": {"description": "The post this one replies to (record.reply.parent), or the quoted post; null for a plain mention."},
+                "items.post_url": {"description": "bsky.app link to that post."},
+                "items.author.id": {"description": "The author's DID."},
+                "items.author.name": {"description": "Display name."},
+                "items.url": {"description": "https://bsky.app/profile/<handle>/post/<rkey>"},
+            },
+            required_outputs=("items", "cursor"),
         ),
-        ProviderAction(
-            key="reply",
+        social_action(
+            "reply",
+            network=NETWORK,
             label="Reply to a reply or mention",
             description=(
                 "Reply to a reply or mention. Private (the default) is a Bluesky chat message to its author and needs an app password that "
                 "allows access to direct messages; private=false posts a public reply in the thread. A dry run reports what would go out."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "comment_id": {**_STR, "description": "The at:// URI of the post to answer (an item's id from comments)."},
-                    "text": {
-                        **_STR,
-                        "description": f"The reply, as given. Public: up to {TEXT_MAX_GRAPHEMES} characters; chat: up to {CHAT_TEXT_MAX_GRAPHEMES}.",
-                    },
-                    "private": {"type": "boolean", "default": True},
-                    "dry_run": {"type": "boolean", "default": False},
+            inputs={
+                "comment_id": {"description": "The at:// URI of the post to answer (an item's id from comments)."},
+                "text": {
+                    "description": f"The reply, as given. Public: up to {TEXT_MAX_GRAPHEMES} characters; chat: up to {CHAT_TEXT_MAX_GRAPHEMES}."
                 },
-                "required": ["comment_id", "text"],
-                "additionalProperties": False,
             },
-            capability="social.reply",
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "replied": {"type": "boolean"},
-                    "reply_id": {"type": ["string", "null"], "description": "Public: the new post's at:// URI. Private: the chat message id."},
-                    "private": {"type": "boolean"},
-                    "url": {"type": ["string", "null"], "description": "Public replies only: the post's bsky.app link."},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_reply": {"type": "object", "description": "A dry run only: what would be sent."},
-                },
-                "required": ["replied", "network"],
+            outputs={
+                "reply_id": {"description": "Public: the new post's at:// URI. Private: the chat message id."},
+                "url": {"description": "Public replies only: the post's bsky.app link."},
+                "would_reply": {"description": "A dry run only: what would be sent."},
             },
-            cost_hint="free",
-            requires_approval=True,
+            required_outputs=("replied", "network"),
         ),
-        ProviderAction(
-            key="like",
+        social_action(
+            "like",
+            network=NETWORK,
             label="Like a post",
             description="Like a reply, mention or any post by its at:// URI. Easily undone, so it needs no approval.",
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {**_STR, "description": "The at:// URI of the post (an item's id from comments)."}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            capability="social.like",
-            output_schema={"type": "object", "properties": {"liked": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}}},
-            cost_hint="free",
+            inputs={"comment_id": {"description": "The at:// URI of the post (an item's id from comments)."}},
         ),
-        ProviderAction(
-            key="repost",
+        social_action(
+            "repost",
+            network=NETWORK,
             label="Repost a post",
             description="Repost a post to your followers. Public, so a person approves it first.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "post_id": {**_STR, "description": "The post's at:// URI, its bsky.app link, or the record key of one of your own posts."},
-                },
-                "required": ["post_id"],
-                "additionalProperties": False,
-            },
-            capability="social.repost",
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "reposted": {"type": "boolean"},
-                    "url": {"type": ["string", "null"], "description": "The reposted post's bsky.app link."},
-                    "network": {"type": "string", "const": NETWORK},
-                },
-            },
-            cost_hint="free",
-            requires_approval=True,
+            inputs={"post_id": {"description": "The post's at:// URI, its bsky.app link, or the record key of one of your own posts."}},
+            outputs={"url": {"description": "The reposted post's bsky.app link."}},
         ),
-        ProviderAction(
-            key="hide",
+        social_action(
+            "hide",
+            network=NETWORK,
             label="Hide a reply under your post",
             description=(
                 "Hide (or unhide) a reply in a thread that starts with one of your own posts, by adding it to that post's thread gate's hidden "
                 "replies. Existing reply rules are kept. A thread that isn't yours is refused with code 'unsupported'. Easily undone."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "comment_id": {**_STR, "description": "The at:// URI of the reply."},
-                    "hidden": {"type": "boolean", "default": True, "description": "false shows the reply again."},
-                },
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            capability="social.hide",
-            output_schema={"type": "object", "properties": {"hidden": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}}},
-            cost_hint="free",
+            inputs={"comment_id": {"description": "The at:// URI of the reply."}, "hidden": {"description": "false shows the reply again."}},
         ),
-        ProviderAction(
-            key="delete_comment",
+        social_action(
+            "delete_comment",
+            network=NETWORK,
             label="Delete one of your replies",
             description=(
                 "Delete one of your own posts (such as a reply) by its at:// URI. Bluesky can't delete other people's replies: that is refused "
                 "with code 'unsupported'. Not undoable, so a person approves it first."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {"comment_id": {**_STR, "description": "The at:// URI of your own post."}},
-                "required": ["comment_id"],
-                "additionalProperties": False,
-            },
-            capability="social.delete_comment",
-            output_schema={"type": "object", "properties": {"deleted": {"type": "boolean"}, "network": {"type": "string", "const": NETWORK}}},
-            cost_hint="free",
-            requires_approval=True,
+            inputs={"comment_id": {"description": "The at:// URI of your own post."}},
         ),
-        ProviderAction(
-            key="message",
+        social_action(
+            "message",
+            network=NETWORK,
             label="Send a chat message",
             description=(
                 "Send a Bluesky chat (direct) message to an account given by DID or handle. Needs an app password that allows access to direct "
                 "messages, and a recipient who accepts messages from you. A dry run reports what would go out."
             ),
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "to": {
-                        "type": "object",
-                        "properties": {
-                            "id": {**_STR, "description": "The account's DID (did:plc:...)."},
-                            "handle": {**_STR, "description": "name.bsky.social or a custom domain, with or without the leading @."},
-                        },
-                        "additionalProperties": False,
-                    },
-                    "text": {**_STR, "description": f"The message, as given (up to {CHAT_TEXT_MAX_GRAPHEMES} characters)."},
-                    "dry_run": {"type": "boolean", "default": False},
-                },
-                "required": ["to", "text"],
-                "additionalProperties": False,
+            inputs={
+                "to.id": {"description": "The account's DID (did:plc:...)."},
+                "to.handle": {"description": "name.bsky.social or a custom domain, with or without the leading @."},
+                "text": {"description": f"The message, as given (up to {CHAT_TEXT_MAX_GRAPHEMES} characters)."},
             },
-            capability="social.message",
-            output_schema={
-                "type": "object",
-                "properties": {
-                    "sent": {"type": "boolean"},
-                    "message_id": {"type": ["string", "null"]},
-                    "network": {"type": "string", "const": NETWORK},
-                    "would_send": {"type": "object", "description": "A dry run only: the recipient and text that would go out."},
-                },
-                "required": ["sent", "network"],
-            },
-            cost_hint="free",
-            requires_approval=True,
+            outputs={"would_send": {"description": "A dry run only: the recipient and text that would go out."}},
+            required_outputs=("sent", "network"),
         ),
     )
 
@@ -586,12 +424,8 @@ class BlueskyProvider(IntegrationProvider):
         if status in (401, 403) or name in ("ExpiredToken", "InvalidToken", "AuthenticationRequired", "AccountTakedown"):
             return IntegrationError(f"Bluesky refused {what}: {detail}. Check the handle and app password.", code=CODE_AUTH)
         if status == 429:
-            retry_after = None
-            try:
-                retry_after = float(_header(resp, "retry-after")) or None
-            except ValueError:
-                pass
-            return IntegrationError(f"Bluesky is rate-limiting {what}; try again in a few minutes.", code=CODE_RATE_LIMITED, retry_after=retry_after)
+            message = f"Bluesky is rate-limiting {what}; try again in a few minutes."
+            return IntegrationError(message, code=CODE_RATE_LIMITED, retry_after=retry_after(resp) or None)
         if status >= 500 or status == 0:
             return IntegrationError(f"Bluesky had a problem on its side during {what} (HTTP {status}): {detail}.", code=CODE_UNAVAILABLE)
         return IntegrationError(f"Bluesky refused {what} (HTTP {status}): {detail}.", code=CODE_INVALID)
@@ -773,7 +607,7 @@ class BlueskyProvider(IntegrationProvider):
         title, description = link, ""
         try:
             resp = ctx.http.get(link)
-            if resp.ok and "html" in (_header(resp, "content-type") or "html").lower():
+            if resp.ok and "html" in (header(resp, "content-type") or "html").lower():
                 page = resp.content[:PAGE_READ_BYTES].decode("utf-8", "replace")
                 meta = {}
                 for tag in _META.findall(page):
@@ -801,8 +635,8 @@ class BlueskyProvider(IntegrationProvider):
             raise _refusal(
                 f"Image {index} is {len(data) / 1_000_000:.2f} MB; Bluesky allows images up to {IMAGE_MAX_BYTES // 1_000_000} MB. Use a smaller image."
             )
-        declared = _header(resp, "content-type").split(";")[0].strip().lower()
-        mime = _sniff_image(data) or (declared if declared.startswith("image/") else None)
+        declared = header(resp, "content-type").split(";")[0].strip().lower()
+        mime = sniff_image(data) or (declared if declared.startswith("image/") else None)
         if not mime:
             raise _refusal(f"Image {index} isn't a picture Bluesky accepts (JPEG, PNG, WebP or GIF): {url}")
         return data, mime
@@ -886,6 +720,11 @@ class BlueskyProvider(IntegrationProvider):
 
     # ---- delete -----------------------------------------------------------------------------
 
+    def _delete_own_post(self, ctx: IntegrationContext, session: dict, rkey: str) -> None:
+        """What ``delete_post`` and ``delete_comment`` both do, after their own checks."""
+        body = {"repo": session["did"], "collection": POST_COLLECTION, "rkey": rkey}
+        self._xrpc_post(ctx, "com.atproto.repo.deleteRecord", "deleting the post", **_auth(session), body=body)
+
     def _action_delete_post(self, args: dict, ctx: IntegrationContext) -> dict:
         raw = str(args.get("rkey") or "").strip().rstrip("/")
         rkey = raw.rsplit("/", 1)[-1]
@@ -899,15 +738,8 @@ class BlueskyProvider(IntegrationProvider):
                 "network": "bluesky",
                 "would_delete": {"collection": POST_COLLECTION, "rkey": rkey},
             }
-        session = self._login(ctx)
-        self._xrpc_post(
-            ctx,
-            "com.atproto.repo.deleteRecord",
-            "deleting the post",
-            **_auth(session),
-            body={"repo": session["did"], "collection": POST_COLLECTION, "rkey": rkey},
-        )
-        return {"deleted": True, "dry_run": False, "rkey": rkey, "network": "bluesky"}
+        self._delete_own_post(ctx, self._login(ctx), rkey)
+        return {"deleted": True, "dry_run": False, "rkey": rkey, "network": NETWORK}
 
     # ---- engagement plumbing ----------------------------------------------------------------
 
@@ -1279,8 +1111,7 @@ class BlueskyProvider(IntegrationProvider):
         def work(session: dict) -> dict:
             if did != session["did"]:
                 raise _refusal("Bluesky can delete only your own posts: that one belongs to someone else.")
-            body = {"repo": session["did"], "collection": POST_COLLECTION, "rkey": rkey}
-            self._xrpc_post(ctx, "com.atproto.repo.deleteRecord", "deleting the post", **_auth(session), body=body)
+            self._delete_own_post(ctx, session, rkey)
             return {"deleted": True, "network": NETWORK}
 
         return self._with_session(ctx, work)

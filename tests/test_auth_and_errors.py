@@ -70,6 +70,17 @@ def test_rate_limit_carries_the_retry_hint(http, ctx):
     assert e.value.code == "rate_limited" and e.value.retry_after == 120
 
 
+@pytest.mark.parametrize(
+    ("value", "seconds"), [("0", None), ("-5", None), ("soon", None), ("Wed, 21 Oct 2015 07:28:00 GMT", None), ("Fri, 01 Jan 2100 00:00:00 GMT", ...)]
+)
+def test_rate_limit_hint_forms(http, ctx, value, seconds):
+    """A wait of nothing is no hint (the error policy's backoff applies); an HTTP date is read as the wait until then."""
+    http.routes[f"{SERVICE}/xrpc/com.atproto.repo.createRecord"] = reply(429, {"error": "RateLimitExceeded"}, headers={"Retry-After": value})
+    with pytest.raises(IntegrationError) as e:
+        BlueskyProvider().run_action("post", {"text": "hi"}, ctx)
+    assert e.value.retry_after == seconds if seconds is not ... else e.value.retry_after > 0
+
+
 def test_server_error_is_unavailable(http, ctx):
     http.routes[f"{SERVICE}/xrpc/com.atproto.repo.createRecord"] = reply(502, raw=b"<html>bad gateway</html>")
     with pytest.raises(IntegrationError) as e:

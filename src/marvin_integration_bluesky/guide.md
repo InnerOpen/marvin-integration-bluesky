@@ -18,7 +18,8 @@ them (Marvin's shared **engagement** capabilities). There is no third-party serv
 
 - **Post to Bluesky** (`post`, capability `social.post`, needs approval) takes `text`, `images`, `alt`, `link` and `dry_run`. Output:
   `posted`, `post_id` (the record key), `url` (the post's link), `network` = `bluesky`; a dry run returns `would_post` instead.
-- **Delete a post** (`delete_post`, needs approval) takes `rkey` (a post's `post_id`) and removes that post: the undo for a mistake.
+- **Delete a post** (`delete_post`, needs approval) takes `rkey` (a post's `post_id`) and removes that post: the undo for a mistake. For a reply you have
+  as an item (its `at://` URI), use `delete_comment`, Marvin's shared social delete.
 
 - **Read replies and mentions** (`comments`, capability `social.comments`): args `since` (the cursor returned last time), `limit`
   (default 50), `kinds`. Returns `items` (oldest first) and `cursor`. Each item has `id` (the post's `at://` URI), `kind`, `post_id`

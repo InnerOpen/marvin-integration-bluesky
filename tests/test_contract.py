@@ -12,6 +12,9 @@ class TestBlueskyContract(IntegrationContract):
     def provider(self):
         return BlueskyProvider()
 
+    def test_declares_its_logo(self, provider):
+        assert provider.logo == "logo.svg"
+
 
 def test_registers_under_its_slug():
     assert isinstance(INTEGRATION_REGISTRY["bluesky"], BlueskyProvider)

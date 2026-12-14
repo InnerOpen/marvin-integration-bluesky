@@ -5,7 +5,7 @@ description = "Bluesky integration for Marvin — Marvin's shared social.post ca
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "marvin-integration-sdk>=0.19,<1",
+    "marvin-integration-sdk>=0.23,<1",
     # Counts grapheme clusters (\X) for Bluesky's 300-character limit; richtext.py has a pure-Python fallback if it is missing.
     "regex>=2023.6",
 ]
