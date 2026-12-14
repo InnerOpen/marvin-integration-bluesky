@@ -8,55 +8,17 @@ Both are easy to get wrong with Python's code-point indexing, so they live here,
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Callable
 
-try:  # the `regex` package implements UAX #29 extended grapheme clusters (\X)
-    import regex as _regex
-except ImportError:  # pragma: no cover - exercised through grapheme_count_fallback in tests
-    _regex = None
+import regex  # implements UAX #29 extended grapheme clusters (\X)
 
 LINK_FEATURE = "app.bsky.richtext.facet#link"
 MENTION_FEATURE = "app.bsky.richtext.facet#mention"
 
-_ZWJ = 0x200D
-_EMOJI_MODIFIERS = range(0x1F3FB, 0x1F400)
-_REGIONAL_INDICATORS = range(0x1F1E6, 0x1F200)
-_TAGS = range(0xE0020, 0xE0080)
-_VARIATION_SELECTORS = (range(0xFE00, 0xFE10), range(0xE0100, 0xE01F0))
-
-
-def _extends(prev: str, ch: str, ri_run: int) -> bool:
-    """Whether ``ch`` continues the grapheme cluster that ``prev`` ends (``ri_run``: regional indicators just before ``ch``)."""
-    cp, pcp = ord(ch), ord(prev)
-    if pcp == 0x0D:
-        return cp == 0x0A
-    if pcp == _ZWJ:  # the next emoji in a ZWJ sequence
-        return unicodedata.category(ch) not in ("Cc", "Zs")
-    if cp == _ZWJ or cp in _EMOJI_MODIFIERS or cp in _TAGS or any(cp in r for r in _VARIATION_SELECTORS):
-        return True
-    if unicodedata.category(ch) in ("Mn", "Mc", "Me"):  # accents, spacing marks, enclosing keycaps
-        return True
-    return cp in _REGIONAL_INDICATORS and pcp in _REGIONAL_INDICATORS and ri_run % 2 == 1  # the second half of a flag
-
-
-def grapheme_count_fallback(text: str) -> int:
-    """A careful stand-in for ``regex``'s ``\\X``: base character plus combining marks, variation selectors, emoji skin tones,
-    ZWJ sequences, tag sequences, keycaps, regional-indicator flag pairs and CRLF. Not full UAX #29 (no Hangul jamo rules)."""
-    count, prev, ri_run = 0, None, 0
-    for ch in text:
-        if prev is None or not _extends(prev, ch, ri_run):
-            count += 1
-        ri_run = ri_run + 1 if ord(ch) in _REGIONAL_INDICATORS else 0
-        prev = ch
-    return count
-
 
 def grapheme_count(text: str) -> int:
     """How many characters Bluesky counts in ``text``."""
-    if _regex is not None:
-        return len(_regex.findall(r"\X", text))
-    return grapheme_count_fallback(text)
+    return len(regex.findall(r"\X", text))
 
 
 _URL = re.compile(r"(?<![\w@])https?://[^\s<>]+", re.IGNORECASE)

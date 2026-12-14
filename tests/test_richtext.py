@@ -2,7 +2,7 @@
 
 import pytest
 
-from marvin_integration_bluesky.richtext import build_facets, find_links, find_mentions, grapheme_count, grapheme_count_fallback
+from marvin_integration_bluesky.richtext import build_facets, find_links, find_mentions, grapheme_count
 
 FAMILY = "👨‍👩‍👧‍👦"  # 7 code points, one grapheme
 CASES = [
@@ -24,11 +24,6 @@ CASES = [
 @pytest.mark.parametrize(("text", "expected"), CASES)
 def test_grapheme_count(text, expected):
     assert grapheme_count(text) == expected
-
-
-@pytest.mark.parametrize(("text", "expected"), CASES)
-def test_fallback_counts_the_same_without_the_regex_package(text, expected):
-    assert grapheme_count_fallback(text) == expected
 
 
 def _slice(text: str, facet: dict) -> str:
